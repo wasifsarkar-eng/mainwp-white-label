@@ -1,0 +1,801 @@
+<?php
+/**
+ * Plugin Name: Site Manager Helper
+ * Description: Installed by your management dashboard. Adds a comments switch, login attempt limits and read-only file browsing that the dashboard controls. Do not edit; remove it from the dashboard.
+ * Version:     1.0.0
+ *
+ * This file is a must-use plugin. It only acts on requests that arrive through
+ * MainWP Child's authenticated `extra_execution` call (signed with the dashboard's key),
+ * plus the comment and login hooks below. It is also loaded on the dashboard itself
+ * when "Protect this dashboard's login" is on.
+ *
+ * @package MWPWL
+ */
+
+defined( 'ABSPATH' ) || exit;
+
+if ( class_exists( 'MWPWL_Agent' ) ) {
+	return;
+}
+
+/**
+ * Class MWPWL_Agent
+ */
+final class MWPWL_Agent {
+
+	const VERSION        = '1.0.0';
+	const OPT_COMMENTS   = 'mwpwl_agent_comments_off';
+	const OPT_LOGIN      = 'mwpwl_agent_login';
+	const OPT_LOCKS      = 'mwpwl_agent_lockouts';
+	const OPT_DB         = 'mwpwl_agent_db';
+	const MAX_DOWNLOAD   = 5242880; // 5 MB.
+	const MAX_VIEW       = 1048576; // 1 MB.
+	const MAX_ENTRIES    = 3000;
+	const MAX_LOG_ROWS   = 2000;
+	const MAX_LOCKS      = 2000;
+
+	/**
+	 * Folders and files holding server credentials; never listed into or read, in any scope.
+	 */
+	const DENIED_NAMES = array( '.ssh', '.gnupg', '.aws', '.kube', '.docker', '.azure', 'id_rsa', 'id_dsa', 'id_ecdsa', 'id_ed25519' );
+
+	/**
+	 * Remaining attempts after a failure in this request, for the login message.
+	 *
+	 * @var int|null
+	 */
+	private static $remaining = null;
+
+	/**
+	 * Register hooks.
+	 */
+	public static function boot() {
+		add_filter( 'mainwp_child_extra_execution', array( __CLASS__, 'handle' ), 10, 2 );
+
+		if ( get_option( self::OPT_COMMENTS ) ) {
+			self::disable_comments();
+		}
+
+		$login = self::login_settings();
+		// Emergency switch: define( 'MWPWL_DISABLE_LOGIN_LIMITS', true ); in wp-config.php if you lock yourself out.
+		$off = defined( 'MWPWL_DISABLE_LOGIN_LIMITS' ) && MWPWL_DISABLE_LOGIN_LIMITS;
+		if ( ! empty( $login['enabled'] ) && ! $off ) {
+			add_filter( 'authenticate', array( __CLASS__, 'block_locked' ), 99, 3 );
+			add_action( 'wp_login_failed', array( __CLASS__, 'on_failed' ), 10, 2 );
+			add_action( 'wp_login', array( __CLASS__, 'on_success' ), 10, 2 );
+			add_filter( 'login_errors', array( __CLASS__, 'login_message' ) );
+		}
+	}
+
+	/* ------------------------------------------------------------------ *
+	 * Remote calls
+	 * ------------------------------------------------------------------ */
+
+	/**
+	 * MainWP Child `extra_execution` filter.
+	 *
+	 * @param array $information Response so far.
+	 * @param array $post        Raw (slashed) POST data of the authenticated request.
+	 * @return array
+	 */
+	public static function handle( $information, $post ) {
+		if ( ! is_array( $post ) || empty( $post['mwpwl_agent'] ) ) {
+			return $information;
+		}
+		$action = preg_replace( '/[^a-z_]/', '', (string) $post['mwpwl_agent'] );
+		$args   = isset( $post['mwpwl_args'] ) ? json_decode( wp_unslash( (string) $post['mwpwl_args'] ), true ) : array();
+		if ( ! is_array( $information ) ) {
+			$information = array();
+		}
+		$information['mwpwl'] = self::run( $action, is_array( $args ) ? $args : array() );
+		return $information;
+	}
+
+	/**
+	 * Run one action. Also used directly on the dashboard for its own login protection.
+	 *
+	 * @param string $action Action.
+	 * @param array  $args   Arguments.
+	 * @return array
+	 */
+	public static function run( $action, $args ) {
+		switch ( $action ) {
+			case 'ping':
+				return array(
+					'ok'           => 1,
+					'version'      => self::VERSION,
+					'hash'         => hash_file( 'sha256', __FILE__ ),
+					'comments_off' => (bool) get_option( self::OPT_COMMENTS ),
+					'login'        => self::login_settings(),
+				);
+			case 'comments':
+				if ( ! empty( $args['off'] ) ) {
+					update_option( self::OPT_COMMENTS, 1 );
+				} else {
+					delete_option( self::OPT_COMMENTS );
+				}
+				return array( 'ok' => 1, 'comments_off' => (bool) get_option( self::OPT_COMMENTS ) );
+			case 'login_settings':
+				update_option( self::OPT_LOGIN, self::sanitize_login( $args ), false );
+				self::install_table();
+				return array( 'ok' => 1, 'login' => self::login_settings() );
+			case 'login_log':
+				return array( 'ok' => 1, 'rows' => self::query_log( $args ), 'lockouts' => self::lockouts() );
+			case 'unlock':
+				$locks = self::lockouts();
+				$ip    = isset( $args['ip'] ) ? (string) $args['ip'] : '';
+				unset( $locks[ $ip ] );
+				update_option( self::OPT_LOCKS, $locks, false );
+				delete_transient( 'mwpwl_ll_' . md5( $ip ) );
+				return array( 'ok' => 1 );
+			case 'rotate_preview':
+				return array( 'ok' => 1, 'users' => self::rotation_users( $args ) );
+			case 'rotate_passwords':
+				return self::rotate_passwords( $args );
+			case 'files_list':
+				return self::files_list( $args );
+			case 'files_read':
+				return self::files_read( $args );
+			case 'uninstall':
+				return self::uninstall();
+		}
+		return array( 'error' => 'Unknown action.' );
+	}
+
+	/* ------------------------------------------------------------------ *
+	 * Comments switch
+	 * ------------------------------------------------------------------ */
+
+	/**
+	 * Turn comments off everywhere: closed for new comments, existing ones hidden, admin screens removed.
+	 * Nothing is deleted; turning it back on restores everything.
+	 */
+	private static function disable_comments() {
+		add_filter( 'comments_open', '__return_false', 20 );
+		add_filter( 'pings_open', '__return_false', 20 );
+		add_filter( 'comments_array', '__return_empty_array', 20 );
+		add_filter( 'get_comments_number', '__return_zero', 20 );
+		add_filter( 'rest_allow_anonymous_comments', '__return_false' );
+		add_filter(
+			'xmlrpc_methods',
+			static function ( $methods ) {
+				unset( $methods['wp.newComment'] );
+				return $methods;
+			}
+		);
+		add_action(
+			'init',
+			static function () {
+				foreach ( get_post_types() as $type ) {
+					if ( post_type_supports( $type, 'comments' ) ) {
+						remove_post_type_support( $type, 'comments' );
+						remove_post_type_support( $type, 'trackbacks' );
+					}
+				}
+			},
+			100
+		);
+		add_action(
+			'admin_menu',
+			static function () {
+				remove_menu_page( 'edit-comments.php' );
+				remove_submenu_page( 'options-general.php', 'options-discussion.php' );
+			},
+			999
+		);
+		add_action(
+			'admin_init',
+			static function () {
+				global $pagenow;
+				if ( 'edit-comments.php' === $pagenow || 'comment.php' === $pagenow ) {
+					wp_safe_redirect( admin_url() );
+					exit;
+				}
+				remove_meta_box( 'dashboard_recent_comments', 'dashboard', 'normal' );
+			}
+		);
+		add_action(
+			'admin_bar_menu',
+			static function ( $bar ) {
+				$bar->remove_node( 'comments' );
+			},
+			999
+		);
+		add_action(
+			'widgets_init',
+			static function () {
+				unregister_widget( 'WP_Widget_Recent_Comments' );
+			},
+			20
+		);
+	}
+
+	/* ------------------------------------------------------------------ *
+	 * Login attempt limits
+	 * ------------------------------------------------------------------ */
+
+	/**
+	 * Default login settings.
+	 *
+	 * @return array
+	 */
+	private static function login_defaults() {
+		return array(
+			'enabled'         => 0,
+			'max_attempts'    => 5,
+			'window_minutes'  => 15,
+			'lockout_minutes' => 30,
+			'allowlist'       => '',
+			'ip_source'       => 'remote',
+			'log_success'     => 1,
+			'show_remaining'  => 1,
+			'retention_days'  => 90,
+		);
+	}
+
+	/**
+	 * Current login settings.
+	 *
+	 * @return array
+	 */
+	public static function login_settings() {
+		$saved = get_option( self::OPT_LOGIN, array() );
+		return array_merge( self::login_defaults(), is_array( $saved ) ? $saved : array() );
+	}
+
+	/**
+	 * Clean incoming login settings.
+	 *
+	 * @param array $in Raw.
+	 * @return array
+	 */
+	private static function sanitize_login( $in ) {
+		$out = self::login_defaults();
+		foreach ( array( 'enabled', 'log_success', 'show_remaining' ) as $key ) {
+			$out[ $key ] = empty( $in[ $key ] ) ? 0 : 1;
+		}
+		$out['max_attempts']    = isset( $in['max_attempts'] ) ? min( 100, max( 0, (int) $in['max_attempts'] ) ) : 5;
+		$out['window_minutes']  = isset( $in['window_minutes'] ) ? min( 1440, max( 1, (int) $in['window_minutes'] ) ) : 15;
+		$out['lockout_minutes'] = isset( $in['lockout_minutes'] ) ? min( 525600, max( 1, (int) $in['lockout_minutes'] ) ) : 30;
+		$out['retention_days']  = isset( $in['retention_days'] ) ? min( 3650, max( 1, (int) $in['retention_days'] ) ) : 90;
+		$out['ip_source']       = isset( $in['ip_source'] ) && in_array( $in['ip_source'], array( 'remote', 'cloudflare', 'forwarded' ), true ) ? $in['ip_source'] : 'remote';
+		$lines                  = array();
+		foreach ( preg_split( '/[\r\n,]+/', isset( $in['allowlist'] ) ? (string) $in['allowlist'] : '' ) as $line ) {
+			$line = trim( $line );
+			// A wildcard must follow a "." or ":" (e.g. 192.168.1.*); a bare "*" would exempt everyone.
+			if ( false !== strpos( $line, '*' ) && ! preg_match( '/^[0-9a-fA-F:.]+[.:]\*$/', $line ) ) {
+				continue;
+			}
+			if ( '' !== $line && preg_match( '#^[0-9a-fA-F:.*/]+$#', $line ) ) {
+				$lines[] = $line;
+			}
+		}
+		$out['allowlist'] = implode( "\n", array_slice( $lines, 0, 200 ) );
+		return $out;
+	}
+
+	/**
+	 * The visitor's IP, from the source the admin chose.
+	 *
+	 * @param array $s Settings.
+	 * @return string
+	 */
+	private static function ip( $s ) {
+		$ip = isset( $_SERVER['REMOTE_ADDR'] ) ? (string) $_SERVER['REMOTE_ADDR'] : ''; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput
+		if ( 'cloudflare' === $s['ip_source'] && ! empty( $_SERVER['HTTP_CF_CONNECTING_IP'] ) ) {
+			$ip = (string) $_SERVER['HTTP_CF_CONNECTING_IP']; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput
+		} elseif ( 'forwarded' === $s['ip_source'] && ! empty( $_SERVER['HTTP_X_FORWARDED_FOR'] ) ) {
+			$parts = explode( ',', (string) $_SERVER['HTTP_X_FORWARDED_FOR'] ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput
+			$ip    = trim( $parts[0] );
+		}
+		return false !== filter_var( $ip, FILTER_VALIDATE_IP ) ? $ip : '';
+	}
+
+	/**
+	 * What lockouts are counted against: the address itself for IPv4, the /64 block for IPv6
+	 * (one IPv6 connection usually owns a whole /64, so per-address counting is easy to dodge).
+	 *
+	 * @param string $ip IP.
+	 * @return string
+	 */
+	public static function lock_key( $ip ) {
+		if ( false !== filter_var( $ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6 ) ) {
+			$bin = inet_pton( $ip );
+			if ( false !== $bin && 16 === strlen( $bin ) ) {
+				return inet_ntop( substr( $bin, 0, 8 ) . str_repeat( "\0", 8 ) ) . '/64';
+			}
+		}
+		return $ip;
+	}
+
+	/**
+	 * Whether an IP is on the allowlist (exact, trailing * wildcard, or IPv4 CIDR).
+	 *
+	 * @param string $ip IP.
+	 * @param array  $s  Settings.
+	 * @return bool
+	 */
+	private static function allowed( $ip, $s ) {
+		foreach ( preg_split( '/\n/', (string) $s['allowlist'] ) as $rule ) {
+			$rule = trim( $rule );
+			if ( '' === $rule ) {
+				continue;
+			}
+			if ( $rule === $ip ) {
+				return true;
+			}
+			if ( '*' === substr( $rule, -1 ) && 0 === strpos( $ip, substr( $rule, 0, -1 ) ) ) {
+				return true;
+			}
+			if ( false !== strpos( $rule, '/' ) && false !== filter_var( $ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4 ) ) {
+				list( $subnet, $bits ) = explode( '/', $rule, 2 );
+				$bits                  = (int) $bits;
+				if ( false !== ip2long( $subnet ) && $bits >= 0 && $bits <= 32 ) {
+					$mask = 0 === $bits ? 0 : ( -1 << ( 32 - $bits ) ) & 0xFFFFFFFF;
+					if ( ( ip2long( $ip ) & $mask ) === ( ip2long( $subnet ) & $mask ) ) {
+						return true;
+					}
+				}
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Active lockouts, expired ones removed.
+	 *
+	 * @return array ip => until timestamp
+	 */
+	public static function lockouts() {
+		$locks = get_option( self::OPT_LOCKS, array() );
+		$locks = is_array( $locks ) ? $locks : array();
+		$now   = time();
+		$live  = array_filter(
+			$locks,
+			static function ( $until ) use ( $now ) {
+				return (int) $until > $now;
+			}
+		);
+		if ( count( $live ) !== count( $locks ) ) {
+			update_option( self::OPT_LOCKS, $live, false );
+		}
+		return $live;
+	}
+
+	/**
+	 * Refuse logins from a locked-out IP. Runs after WordPress has checked the password,
+	 * so the refusal always wins.
+	 *
+	 * @param WP_User|WP_Error|null $user     Result so far.
+	 * @param string                $username Username.
+	 * @return WP_User|WP_Error|null
+	 */
+	public static function block_locked( $user, $username = '' ) {
+		if ( '' === (string) $username ) {
+			return $user;
+		}
+		$s     = self::login_settings();
+		$ip    = self::ip( $s );
+		$key   = self::lock_key( $ip );
+		$locks = self::lockouts();
+		if ( '' !== $ip && isset( $locks[ $key ] ) && ! self::allowed( $ip, $s ) ) {
+			$minutes = max( 1, (int) ceil( ( $locks[ $key ] - time() ) / 60 ) );
+			/* translators: %d: minutes */
+			return new WP_Error( 'mwpwl_locked', sprintf( __( '<strong>Error:</strong> Too many failed login attempts. Try again in %d minute(s).' ), $minutes ) );
+		}
+		return $user;
+	}
+
+	/**
+	 * Count a failed login and lock the IP when it reaches the limit.
+	 *
+	 * @param string        $username Username tried.
+	 * @param WP_Error|null $error    Why it failed.
+	 */
+	public static function on_failed( $username, $error = null ) {
+		$s    = self::login_settings();
+		$ip   = self::ip( $s );
+		$lock = self::lock_key( $ip );
+		if ( $error instanceof WP_Error && in_array( 'mwpwl_locked', $error->get_error_codes(), true ) ) {
+			// A locked-out attacker keeps hammering; one log row per minute per IP is enough.
+			$throttle = 'mwpwl_lb_' . md5( $lock );
+			if ( false === get_transient( $throttle ) ) {
+				set_transient( $throttle, 1, 60 );
+				self::log( 'blocked', $username, $ip );
+			}
+			return;
+		}
+		self::log( 'failed', $username, $ip );
+		if ( '' === $ip || (int) $s['max_attempts'] < 1 || self::allowed( $ip, $s ) ) {
+			return;
+		}
+		$key   = 'mwpwl_ll_' . md5( $lock );
+		$count = (int) get_transient( $key ) + 1;
+		if ( $count >= (int) $s['max_attempts'] ) {
+			$locks          = self::lockouts();
+			$locks[ $lock ] = time() + 60 * (int) $s['lockout_minutes'];
+			// Keep the list bounded during a large distributed attack: drop the soonest-expiring entries.
+			if ( count( $locks ) > self::MAX_LOCKS ) {
+				arsort( $locks );
+				$locks = array_slice( $locks, 0, self::MAX_LOCKS, true );
+			}
+			update_option( self::OPT_LOCKS, $locks, false );
+			delete_transient( $key );
+			self::log( 'locked', $username, $ip );
+			self::$remaining = 0;
+			return;
+		}
+		set_transient( $key, $count, 60 * (int) $s['window_minutes'] );
+		self::$remaining = (int) $s['max_attempts'] - $count;
+	}
+
+	/**
+	 * Successful login: clear the counter and log it.
+	 *
+	 * @param string  $login Login.
+	 * @param WP_User $user  User.
+	 */
+	public static function on_success( $login, $user = null ) {
+		$s  = self::login_settings();
+		$ip = self::ip( $s );
+		delete_transient( 'mwpwl_ll_' . md5( self::lock_key( $ip ) ) );
+		if ( ! empty( $s['log_success'] ) ) {
+			self::log( 'success', $login, $ip );
+		}
+	}
+
+	/**
+	 * Add "N attempts remaining" to the login error.
+	 *
+	 * @param string $message Error HTML.
+	 * @return string
+	 */
+	public static function login_message( $message ) {
+		$s = self::login_settings();
+		if ( null === self::$remaining || empty( $s['show_remaining'] ) || (int) $s['max_attempts'] < 1 ) {
+			return $message;
+		}
+		if ( 0 === self::$remaining ) {
+			/* translators: %d: minutes */
+			return $message . '<br>' . sprintf( esc_html__( 'Too many failed attempts. Logins from your address are blocked for %d minute(s).' ), (int) $s['lockout_minutes'] );
+		}
+		/* translators: %d: attempts */
+		return $message . '<br>' . sprintf( esc_html( _n( '%d attempt remaining.', '%d attempts remaining.', self::$remaining ) ), (int) self::$remaining );
+	}
+
+	/**
+	 * Attempts table name.
+	 *
+	 * @return string
+	 */
+	private static function table() {
+		global $wpdb;
+		return $wpdb->prefix . 'mwpwl_login_attempts';
+	}
+
+	/**
+	 * Create the attempts table once.
+	 */
+	private static function install_table() {
+		if ( '1' === (string) get_option( self::OPT_DB ) ) {
+			return;
+		}
+		global $wpdb;
+		require_once ABSPATH . 'wp-admin/includes/upgrade.php';
+		$table = self::table();
+		dbDelta(
+			"CREATE TABLE {$table} (
+				id bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+				created_at datetime NOT NULL,
+				ip varchar(45) NOT NULL DEFAULT '',
+				username varchar(100) NOT NULL DEFAULT '',
+				result varchar(16) NOT NULL DEFAULT '',
+				country varchar(2) NOT NULL DEFAULT '',
+				user_agent varchar(255) NOT NULL DEFAULT '',
+				PRIMARY KEY  (id),
+				KEY created_at (created_at),
+				KEY ip (ip)
+			) " . $wpdb->get_charset_collate() . ';'
+		);
+		update_option( self::OPT_DB, '1' );
+	}
+
+	/**
+	 * Record an attempt.
+	 *
+	 * @param string $result   failed|locked|blocked|success.
+	 * @param string $username Username.
+	 * @param string $ip       IP.
+	 */
+	private static function log( $result, $username, $ip ) {
+		global $wpdb;
+		self::install_table();
+		$country = isset( $_SERVER['HTTP_CF_IPCOUNTRY'] ) ? strtoupper( substr( preg_replace( '/[^A-Za-z]/', '', (string) $_SERVER['HTTP_CF_IPCOUNTRY'] ), 0, 2 ) ) : ''; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput
+		$agent   = isset( $_SERVER['HTTP_USER_AGENT'] ) ? substr( sanitize_text_field( wp_unslash( $_SERVER['HTTP_USER_AGENT'] ) ), 0, 255 ) : ''; // phpcs:ignore WordPress.Security.ValidatedSanitizedInput
+		$wpdb->insert( // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+			self::table(),
+			array(
+				'created_at' => gmdate( 'Y-m-d H:i:s' ),
+				'ip'         => $ip,
+				'username'   => substr( sanitize_user( (string) $username ), 0, 100 ),
+				'result'     => $result,
+				'country'    => $country,
+				'user_agent' => $agent,
+			)
+		);
+		// Prune now and then instead of on every attempt.
+		if ( 1 === wp_rand( 1, 50 ) ) {
+			$s = self::login_settings();
+			$wpdb->query( $wpdb->prepare( 'DELETE FROM ' . self::table() . ' WHERE created_at < %s', gmdate( 'Y-m-d H:i:s', time() - DAY_IN_SECONDS * (int) $s['retention_days'] ) ) ); // phpcs:ignore WordPress.DB
+		}
+	}
+
+	/**
+	 * Read attempts.
+	 *
+	 * @param array $args days, limit.
+	 * @return array
+	 */
+	public static function query_log( $args ) {
+		global $wpdb;
+		if ( '1' !== (string) get_option( self::OPT_DB ) ) {
+			return array();
+		}
+		$days  = isset( $args['days'] ) ? min( 3650, max( 1, (int) $args['days'] ) ) : 7;
+		$limit = isset( $args['limit'] ) ? min( self::MAX_LOG_ROWS, max( 1, (int) $args['limit'] ) ) : 500;
+		$rows  = $wpdb->get_results( $wpdb->prepare( 'SELECT created_at, ip, username, result, country, user_agent FROM ' . self::table() . ' WHERE created_at >= %s ORDER BY id DESC LIMIT %d', gmdate( 'Y-m-d H:i:s', time() - DAY_IN_SECONDS * $days ), $limit ), ARRAY_A ); // phpcs:ignore WordPress.DB
+		return is_array( $rows ) ? $rows : array();
+	}
+
+	/* ------------------------------------------------------------------ *
+	 * Password rotation
+	 * ------------------------------------------------------------------ */
+
+	/**
+	 * Accounts a rotation would change: users with one of the roles, minus excluded usernames.
+	 *
+	 * @param array $args roles[], exclude[].
+	 * @return array
+	 */
+	private static function rotation_users( $args ) {
+		$roles = array_values( array_filter( array_map( 'sanitize_key', isset( $args['roles'] ) ? (array) $args['roles'] : array() ) ) );
+		if ( empty( $roles ) ) {
+			return array();
+		}
+		$exclude = array();
+		foreach ( isset( $args['exclude'] ) ? (array) $args['exclude'] : array() as $login ) {
+			$exclude[] = strtolower( trim( (string) $login ) );
+		}
+		$out = array();
+		foreach ( get_users( array( 'role__in' => $roles, 'fields' => array( 'ID', 'user_login', 'user_email' ) ) ) as $user ) {
+			if ( in_array( strtolower( $user->user_login ), $exclude, true ) ) {
+				continue;
+			}
+			$out[] = array( 'id' => (int) $user->ID, 'login' => $user->user_login, 'email' => $user->user_email );
+		}
+		return $out;
+	}
+
+	/**
+	 * Give each matching account a new random password.
+	 * New passwords are only sent back to the dashboard over HTTPS, so they never cross the network in plain text.
+	 *
+	 * @param array $args roles[], exclude[], length, logout, email, store.
+	 * @return array
+	 */
+	private static function rotate_passwords( $args ) {
+		$users  = self::rotation_users( $args );
+		$length = isset( $args['length'] ) ? min( 64, max( 16, (int) $args['length'] ) ) : 24;
+		$send   = ! empty( $args['store'] ) && is_ssl();
+		$out    = array(
+			'ok'        => 1,
+			'changed'   => array(),
+			'passwords' => array(),
+			'https'     => is_ssl(),
+			'emailed'   => 0,
+		);
+		foreach ( $users as $user ) {
+			$password = wp_generate_password( $length, true, false );
+			wp_set_password( $password, $user['id'] );
+			if ( ! empty( $args['logout'] ) && class_exists( 'WP_Session_Tokens' ) ) {
+				WP_Session_Tokens::get_instance( $user['id'] )->destroy_all();
+			}
+			if ( ! empty( $args['email'] ) && is_email( $user['email'] ) ) {
+				$site = wp_specialchars_decode( get_bloginfo( 'name' ), ENT_QUOTES );
+				/* translators: %s: site name */
+				$subject = sprintf( __( '[%s] Your password was changed' ), $site );
+				/* translators: 1: username, 2: site name, 3: username, 4: password, 5: login URL */
+				$body = sprintf( __( "Hello %1\$s,\n\nYour password for %2\$s was changed automatically, as scheduled by the site administrator.\n\nUsername: %3\$s\nNew password: %4\$s\n\nLog in: %5\$s\n\nDelete this email once you have saved the password somewhere safe.\n" ), $user['login'], $site, $user['login'], $password, wp_login_url() );
+				if ( wp_mail( $user['email'], $subject, $body ) ) {
+					++$out['emailed'];
+				}
+			}
+			if ( $send ) {
+				$out['passwords'][ $user['login'] ] = $password;
+			}
+			$out['changed'][] = $user['login'];
+		}
+		return $out;
+	}
+
+	/* ------------------------------------------------------------------ *
+	 * Read-only file browser
+	 * ------------------------------------------------------------------ */
+
+	/**
+	 * Resolve a requested path inside the allowed base, refusing anything outside it (including via symlinks).
+	 *
+	 * @param array $args scope (root|parent), path.
+	 * @return array [ base, target ] or [ null, error ]
+	 */
+	private static function resolve( $args ) {
+		$root = realpath( ABSPATH );
+		if ( false === $root ) {
+			return array( null, 'WordPress folder not found.' );
+		}
+		$base = ( isset( $args['scope'] ) && 'parent' === $args['scope'] ) ? realpath( dirname( $root ) ) : $root;
+		if ( false === $base || ! @is_readable( $base ) ) { // phpcs:ignore WordPress.PHP.NoSilencedErrors
+			return array( null, 'That folder cannot be read on this server.' );
+		}
+		$rel    = isset( $args['path'] ) ? str_replace( '\\', '/', (string) $args['path'] ) : '';
+		$rel    = trim( $rel, '/' );
+		$target = '' === $rel ? $base : realpath( $base . DIRECTORY_SEPARATOR . $rel );
+		if ( false === $target ) {
+			return array( null, 'Path not found.' );
+		}
+		$nb = rtrim( str_replace( '\\', '/', $base ), '/' ) . '/';
+		$nt = rtrim( str_replace( '\\', '/', $target ), '/' ) . '/';
+		if ( 0 !== strpos( $nt, $nb ) ) {
+			return array( null, 'Path is outside the allowed folder.' );
+		}
+		foreach ( explode( '/', trim( substr( $nt, strlen( $nb ) ), '/' ) ) as $segment ) {
+			if ( self::denied( $segment ) ) {
+				return array( null, 'Server credential files (SSH keys, cloud credentials) cannot be opened from the dashboard.' );
+			}
+		}
+		return array( $base, $target );
+	}
+
+	/**
+	 * Whether a file or folder name is a server credential store.
+	 *
+	 * @param string $name Name.
+	 * @return bool
+	 */
+	private static function denied( $name ) {
+		return '' !== $name && in_array( strtolower( $name ), self::DENIED_NAMES, true );
+	}
+
+	/**
+	 * Path of $target relative to $base, with forward slashes.
+	 *
+	 * @param string $base   Base.
+	 * @param string $target Target.
+	 * @return string
+	 */
+	private static function rel( $base, $target ) {
+		return ltrim( substr( str_replace( '\\', '/', $target ), strlen( rtrim( str_replace( '\\', '/', $base ), '/' ) ) ), '/' );
+	}
+
+	/**
+	 * List a folder, hidden entries included.
+	 *
+	 * @param array $args scope, path.
+	 * @return array
+	 */
+	private static function files_list( $args ) {
+		list( $base, $target ) = self::resolve( $args );
+		if ( null === $base ) {
+			return array( 'error' => $target );
+		}
+		if ( ! is_dir( $target ) ) {
+			return array( 'error' => 'Not a folder.' );
+		}
+		$names = @scandir( $target ); // phpcs:ignore WordPress.PHP.NoSilencedErrors
+		if ( false === $names ) {
+			return array( 'error' => 'This folder cannot be read (permissions).' );
+		}
+		$entries   = array();
+		$truncated = false;
+		foreach ( $names as $name ) {
+			if ( '.' === $name || '..' === $name ) {
+				continue;
+			}
+			if ( count( $entries ) >= self::MAX_ENTRIES ) {
+				$truncated = true;
+				break;
+			}
+			$full      = $target . DIRECTORY_SEPARATOR . $name;
+			$is_link   = is_link( $full );
+			$is_dir    = is_dir( $full );
+			$perms     = @fileperms( $full ); // phpcs:ignore WordPress.PHP.NoSilencedErrors
+			$entries[] = array(
+				'name'     => $name,
+				'type'     => $is_dir ? 'dir' : 'file',
+				'link'     => $is_link,
+				'size'     => $is_dir ? null : (int) @filesize( $full ), // phpcs:ignore WordPress.PHP.NoSilencedErrors
+				'mtime'    => (int) @filemtime( $full ), // phpcs:ignore WordPress.PHP.NoSilencedErrors
+				'perms'    => false !== $perms ? substr( sprintf( '%o', $perms ), -4 ) : '',
+				'hidden'   => '.' === $name[0],
+				'readable' => ! self::denied( $name ) && is_readable( $full ),
+			);
+		}
+		usort(
+			$entries,
+			static function ( $a, $b ) {
+				if ( $a['type'] !== $b['type'] ) {
+					return 'dir' === $a['type'] ? -1 : 1;
+				}
+				return strcasecmp( $a['name'], $b['name'] );
+			}
+		);
+		return array(
+			'ok'        => 1,
+			'path'      => self::rel( $base, $target ),
+			'entries'   => $entries,
+			'truncated' => $truncated,
+			'can_up'    => $base !== $target,
+		);
+	}
+
+	/**
+	 * Read one file (view: text up to 1 MB; download: up to 5 MB). Never writes.
+	 *
+	 * @param array $args scope, path, mode.
+	 * @return array
+	 */
+	private static function files_read( $args ) {
+		list( $base, $target ) = self::resolve( $args );
+		if ( null === $base ) {
+			return array( 'error' => $target );
+		}
+		if ( ! is_file( $target ) || ! is_readable( $target ) ) {
+			return array( 'error' => 'File cannot be read.' );
+		}
+		$size     = (int) filesize( $target );
+		$download = isset( $args['mode'] ) && 'download' === $args['mode'];
+		$limit    = $download ? self::MAX_DOWNLOAD : self::MAX_VIEW;
+		if ( $size > $limit ) {
+			return array( 'error' => sprintf( 'File is too large (%s MB; the limit is %s MB).', round( $size / 1048576, 1 ), $limit / 1048576 ) );
+		}
+		$data = (string) file_get_contents( $target ); // phpcs:ignore WordPress.WP.AlternativeFunctions
+		$out  = array(
+			'ok'     => 1,
+			'name'   => basename( $target ),
+			'path'   => self::rel( $base, $target ),
+			'size'   => $size,
+			'mtime'  => (int) filemtime( $target ),
+			'binary' => false !== strpos( substr( $data, 0, 8192 ), "\0" ),
+		);
+		if ( ! $download && $out['binary'] ) {
+			return $out;
+		}
+		$out['content'] = base64_encode( $data ); // phpcs:ignore WordPress.PHP.DiscouragedPHPFunctions
+		return $out;
+	}
+
+	/* ------------------------------------------------------------------ *
+	 * Removal
+	 * ------------------------------------------------------------------ */
+
+	/**
+	 * Remove the helper's settings, log table and this file.
+	 * The file is only deleted when it is the copy in mu-plugins, never the dashboard's source copy.
+	 *
+	 * @return array
+	 */
+	private static function uninstall() {
+		global $wpdb;
+		foreach ( array( self::OPT_COMMENTS, self::OPT_LOGIN, self::OPT_LOCKS, self::OPT_DB ) as $option ) {
+			delete_option( $option );
+		}
+		$wpdb->query( 'DROP TABLE IF EXISTS ' . self::table() ); // phpcs:ignore WordPress.DB
+		$removed = false;
+		if ( 'mu-plugins' === basename( dirname( __FILE__ ) ) && 'mwpwl-agent.php' === basename( __FILE__ ) ) {
+			$removed = @unlink( __FILE__ ); // phpcs:ignore WordPress.PHP.NoSilencedErrors, WordPress.WP.AlternativeFunctions
+		}
+		return array( 'ok' => 1, 'file_removed' => $removed );
+	}
+}
+
+MWPWL_Agent::boot();
